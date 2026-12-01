@@ -84,7 +84,7 @@ context; the currently released model weights are listed in
 | --- | --- |
 | [`Model/`](./Model) | Pre-trained object-detection weights for DSLR and UAV imagery |
 | [`Script/Dataset_Preprocess/`](./Script/Dataset_Preprocess) | Task-specific Labelme conversion tools; see its README before choosing a branch |
-| [`Script/labelme2coco_withocclusion/`](./Script/labelme2coco_withocclusion) | Labelme-to-COCO conversion tools with occlusion support (unuse) |
+| [`Script/labelme2coco_withocclusion/`](./Script/labelme2coco_withocclusion) | Labelme-to-COCO conversion tools with occlusion support (Not Use) |
 | [`Script/UAV_Tile/`](./Script/UAV_Tile) | Utilities for tiling UAV orthophotos |
 | [`Script/Viz/`](./Script/Viz) | Dataset statistics and visualization utilities |
 | [`MIPDB_Markdown/`](./MIPDB_Markdown) | Detailed annotation protocol and Labelme guide |
