@@ -44,7 +44,7 @@ def _parse_label(label):
     return "stem", label
 
 
-def _get_bbox_from_points(points, expansion=0):
+def _get_bbox_from_points(points, expansion=0, image_width=None, image_height=None):
     """Compute [x_min, y_min, w, h] bbox from points, with optional expansion."""
     if not points:
         return [0.0, 0.0, 0.0, 0.0]
@@ -54,6 +54,12 @@ def _get_bbox_from_points(points, expansion=0):
     y_min = min(y_coords) - expansion
     x_max = max(x_coords) + expansion
     y_max = max(y_coords) + expansion
+    if image_width is not None:
+        x_min = max(0.0, min(x_min, image_width))
+        x_max = max(0.0, min(x_max, image_width))
+    if image_height is not None:
+        y_min = max(0.0, min(y_min, image_height))
+        y_max = max(0.0, min(y_max, image_height))
     w = max(0.0, x_max - x_min)
     h = max(0.0, y_max - y_min)
     return [x_min, y_min, w, h]
@@ -295,7 +301,12 @@ def convert_labelme_to_yolo(
                             visibility = visibility[:num_keypoints]
 
                         # Compute bbox (using updated points)
-                        bbox = _get_bbox_from_points(points, expansion=bbox_expansion)
+                        bbox = _get_bbox_from_points(
+                            points,
+                            expansion=bbox_expansion,
+                            image_width=img_width,
+                            image_height=img_height,
+                        )
                         x, y, w, h = bbox
                         # 归一化并确保不超过1
                         x_center = min((x + w / 2) / img_width, 1.0)

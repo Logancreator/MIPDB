@@ -1,45 +1,91 @@
-"""Plot stage-wise regression results for true and predicted values."""
+"""Plot leaf-count predictions before and after fine-tuning."""
 
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.lines import Line2D
 from scipy import stats
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 
-INPUT_FILE = Path(__file__).with_name("hzau_ev.xlsx")
-OUTPUT_FILE = Path(__file__).with_name("regression_by_stage.png")
+INPUT_FILE = Path(__file__).with_name("SI-2.xlsx")
+OUTPUT_FILE = Path(__file__).with_name("regression_before_after_finetune.png")
 
-FIG_SIZE = (7.2, 5.2)
+FIG_SIZE = (12.0, 5.8)
 OUTPUT_DPI = 600
 RANDOM_SEED = 42
 
 TRUE_COLUMN = "True Values"
 PREDICTED_COLUMN = "Predicted Values"
-GROUP_COLUMN = "Stage"
+STAGE_COLUMN = "Stage"
+CLASS_COLUMN = "Class"
+NAME_COLUMN = "Name"
 
-COLORS = plt.get_cmap("tab10")
-FONT_LABEL = 12
-FONT_TITLE = 14
-FONT_TICK = 10
-FONT_LEGEND = 9
+CLASS_ORDER = ("ZeroShot", "FineTune")
+CLASS_TITLES = {
+    "ZeroShot": "Before fine-tuning (zero-shot)",
+    "FineTune": "After fine-tuning",
+}
+STAGE_LABELS = {"v3-v5": "V3–V5", "v6-vt": "V6–VT"}
+STAGE_COLORS = {"v3-v5": "#2878B5", "v6-vt": "#E07A2D"}
+
+FONT_LABEL = 11
+FONT_TITLE = 13
+FONT_TICK = 9
 FONT_STATS = 8.5
 
 
 def load_data(path: Path) -> pd.DataFrame:
-    """Load and validate the regression table."""
+    """Load predictions and verify that both conditions contain the same images."""
     data = pd.read_excel(path)
-    required_columns = {TRUE_COLUMN, PREDICTED_COLUMN, GROUP_COLUMN}
-    missing_columns = required_columns.difference(data.columns)
-    if missing_columns:
-        missing = ", ".join(sorted(missing_columns))
-        raise ValueError(f"Missing required columns: {missing}")
+    required = (
+        TRUE_COLUMN,
+        PREDICTED_COLUMN,
+        STAGE_COLUMN,
+        CLASS_COLUMN,
+        NAME_COLUMN,
+    )
+    missing = set(required).difference(data.columns)
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(sorted(missing))}")
 
-    data = data[[TRUE_COLUMN, PREDICTED_COLUMN, GROUP_COLUMN]].dropna()
-    if data.empty:
-        raise ValueError("The input file contains no complete rows to plot.")
+    data = data[list(required)].copy()
+    if data.isna().any().any():
+        raise ValueError("The input contains missing values in required columns.")
+
+    for column in (TRUE_COLUMN, PREDICTED_COLUMN):
+        data[column] = pd.to_numeric(data[column], errors="raise")
+    if not np.isfinite(data[[TRUE_COLUMN, PREDICTED_COLUMN]].to_numpy()).all():
+        raise ValueError("True and predicted values must be finite numbers.")
+
+    data[CLASS_COLUMN] = data[CLASS_COLUMN].astype(str)
+    data[STAGE_COLUMN] = data[STAGE_COLUMN].astype(str).str.lower()
+    data[NAME_COLUMN] = data[NAME_COLUMN].astype(str)
+
+    classes = set(data[CLASS_COLUMN])
+    if classes != set(CLASS_ORDER):
+        raise ValueError(
+            f"Expected exactly {CLASS_ORDER} in {CLASS_COLUMN}, found {sorted(classes)}."
+        )
+    if data.duplicated([NAME_COLUMN, CLASS_COLUMN]).any():
+        raise ValueError("Each image must appear only once in each fine-tuning condition.")
+
+    paired = data.pivot(index=NAME_COLUMN, columns=CLASS_COLUMN)
+    if paired.isna().any().any():
+        raise ValueError("Every image must have both before- and after-fine-tuning rows.")
+    for column in (TRUE_COLUMN, STAGE_COLUMN):
+        before = paired[column][CLASS_ORDER[0]]
+        after = paired[column][CLASS_ORDER[1]]
+        if not before.equals(after):
+            raise ValueError(
+                f"Each image must have matching {column} values before and after fine-tuning."
+            )
+
+    unknown_stages = set(data[STAGE_COLUMN]).difference(STAGE_LABELS)
+    if unknown_stages:
+        raise ValueError(f"Unknown growth stages: {sorted(unknown_stages)}")
     return data
 
 
@@ -49,7 +95,7 @@ def confidence_band(
     x_range: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Return a 95% confidence band for the fitted mean response."""
-    if len(x) < 3:
+    if len(x) < 3 or np.ptp(x) == 0:
         return None
 
     slope, intercept, *_ = stats.linregress(x, y)
@@ -58,9 +104,6 @@ def confidence_band(
     residual_error = np.sqrt(np.sum(residuals**2) / degrees_of_freedom)
     x_mean = np.mean(x)
     sum_squared_deviations = np.sum((x - x_mean) ** 2)
-    if sum_squared_deviations == 0:
-        return None
-
     t_value = stats.t.ppf(0.975, degrees_of_freedom)
     margin = t_value * residual_error * np.sqrt(
         1 / len(x) + (x_range - x_mean) ** 2 / sum_squared_deviations
@@ -69,47 +112,37 @@ def confidence_band(
     return fitted - margin, fitted + margin
 
 
-def draw_group(
+def draw_stage(
     ax: plt.Axes,
+    group: pd.DataFrame,
     stage: str,
-    data: pd.DataFrame,
-    color: tuple[float, ...],
-    random_state: np.random.Generator,
+    jitter: dict[str, float],
     stats_index: int,
 ) -> None:
-    """Draw one stage, its fitted line, confidence band, and statistics."""
-    x = data[TRUE_COLUMN].to_numpy(dtype=float)
-    y = data[PREDICTED_COLUMN].to_numpy(dtype=float)
-    sample_count = len(x)
-
-    jitter_scale = 0.012 * max(np.ptp(x), np.ptp(y), 1.0)
-    x_plot = x + random_state.normal(0, jitter_scale, sample_count)
-    y_plot = y + random_state.normal(0, jitter_scale, sample_count)
+    """Draw one growth stage and report fit and prediction-error statistics."""
+    x = group[TRUE_COLUMN].to_numpy(dtype=float)
+    y = group[PREDICTED_COLUMN].to_numpy(dtype=float)
+    x_plot = np.array(
+        [value + jitter[name] for value, name in zip(x, group[NAME_COLUMN])]
+    )
+    color = STAGE_COLORS[stage]
 
     ax.scatter(
         x_plot,
-        y_plot,
-        s=42,
+        y,
+        s=44,
         color=color,
-        alpha=0.68,
+        alpha=0.76,
         edgecolors="white",
-        linewidths=0.35,
-        label=f"{stage} (n={sample_count})",
+        linewidths=0.5,
         zorder=3,
     )
 
-    if sample_count >= 2 and np.ptp(x) > 0:
+    if len(x) >= 2 and np.ptp(x) > 0:
         slope, intercept, r_value, _, _ = stats.linregress(x, y)
-        x_range = np.linspace(x.min(), x.max(), 120)
+        x_range = np.linspace(x.min(), x.max(), 100)
         fitted = slope * x_range + intercept
-        ax.plot(
-            x_range,
-            fitted,
-            color=color,
-            linewidth=2.0,
-            label=f"{stage} fit",
-            zorder=4,
-        )
+        ax.plot(x_range, fitted, color=color, linewidth=1.8, zorder=4)
 
         band = confidence_band(x, y, x_range)
         if band is not None:
@@ -129,15 +162,14 @@ def draw_group(
     rmse = np.sqrt(mean_squared_error(x, y))
     mae = mean_absolute_error(x, y)
     stats_text = (
-        f"{stage}\n"
-        f"$R^2$ = {r_squared:.3f}\n"
-        f"RMSE = {rmse:.3f}\n"
-        f"MAE = {mae:.3f}\n"
-        f"n = {sample_count}"
+        f"{STAGE_LABELS[stage]} (n={len(x)})\n"
+        f"Linear-fit R² = {r_squared:.3f}\n"
+        f"RMSE = {rmse:.3f} leaves\n"
+        f"MAE = {mae:.3f} leaves"
     )
     ax.text(
         0.035,
-        0.965 - stats_index * 0.18,
+        0.965 - stats_index * 0.22,
         stats_text,
         transform=ax.transAxes,
         fontsize=FONT_STATS,
@@ -145,10 +177,10 @@ def draw_group(
         va="top",
         linespacing=1.25,
         bbox={
-            "boxstyle": "round,pad=0.45",
+            "boxstyle": "round,pad=0.4",
             "facecolor": "white",
             "edgecolor": color,
-            "alpha": 0.88,
+            "alpha": 0.9,
             "linewidth": 0.8,
         },
         zorder=5,
@@ -156,92 +188,108 @@ def draw_group(
 
 
 def create_plot(data: pd.DataFrame) -> plt.Figure:
-    """Create the stage-wise true-versus-predicted figure."""
+    """Create paired panels for zero-shot and fine-tuned predictions."""
     plt.rcParams["axes.unicode_minus"] = False
-    fig, ax = plt.subplots(figsize=FIG_SIZE)
-    random_state = np.random.default_rng(RANDOM_SEED)
+    fig, axes = plt.subplots(1, 2, figsize=FIG_SIZE, sharex=True, sharey=True)
 
-    stages = list(data[GROUP_COLUMN].drop_duplicates())
-    colors = [COLORS(index % COLORS.N) for index in range(len(stages))]
-    for stats_index, (stage, group) in enumerate(
-        data.groupby(GROUP_COLUMN, sort=False)
-    ):
-        draw_group(
-            ax,
-            str(stage),
-            group,
-            colors[stats_index],
-            random_state,
-            stats_index,
-        )
+    names = sorted(data[NAME_COLUMN].unique())
+    random_state = np.random.default_rng(RANDOM_SEED)
+    jitter = {name: float(random_state.uniform(-0.06, 0.06)) for name in names}
 
     all_values = data[[TRUE_COLUMN, PREDICTED_COLUMN]].to_numpy(dtype=float)
-    value_min = all_values.min()
-    value_max = all_values.max()
-    margin = 0.04 * max(value_max - value_min, 1.0)
-    axis_min = value_min - margin
-    axis_max = value_max + margin
+    axis_min = 0.0
+    axis_max = float(np.ceil(all_values.max() + 0.75))
+    axis_range = np.array([axis_min, axis_max])
 
-    ax.plot(
-        [axis_min, axis_max],
-        [axis_min, axis_max],
-        color="#333333",
-        linestyle=(0, (4, 3)),
-        linewidth=1.3,
-        alpha=0.8,
-        label="1:1 line",
-        zorder=1,
+    for ax, class_name in zip(axes, CLASS_ORDER):
+        condition = data[data[CLASS_COLUMN] == class_name]
+        for stats_index, stage in enumerate(STAGE_LABELS):
+            group = condition[condition[STAGE_COLUMN] == stage]
+            draw_stage(ax, group, stage, jitter, stats_index)
+
+        ax.plot(
+            axis_range,
+            axis_range,
+            color="#333333",
+            linestyle=(0, (4, 3)),
+            linewidth=1.2,
+            alpha=0.8,
+            zorder=1,
+        )
+        ax.set_xlim(axis_min, axis_max)
+        ax.set_ylim(axis_min, axis_max)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_title(CLASS_TITLES[class_name], fontsize=FONT_TITLE, fontweight="bold")
+        ax.set_xlabel("Measured leaf count", fontsize=FONT_LABEL, labelpad=7)
+        ax.tick_params(
+            axis="both",
+            which="major",
+            labelsize=FONT_TICK,
+            width=0.9,
+            length=4,
+            direction="out",
+        )
+        ax.grid(
+            True,
+            linestyle=":",
+            linewidth=0.8,
+            color="#8c8c8c",
+            alpha=0.35,
+            zorder=0,
+        )
+        ax.set_axisbelow(True)
+        for spine in ax.spines.values():
+            spine.set_linewidth(0.9)
+            spine.set_color("#444444")
+
+    axes[0].set_ylabel("Predicted leaf count", fontsize=FONT_LABEL, labelpad=8)
+    stage_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            linestyle="",
+            markerfacecolor=STAGE_COLORS[stage],
+            markeredgecolor="white",
+            markersize=8,
+            label=STAGE_LABELS[stage],
+        )
+        for stage in STAGE_LABELS
+    ]
+    stage_handles.extend(
+        [
+            Line2D([0], [0], color="#333333", linestyle=(0, (4, 3)), label="1:1 line"),
+            Line2D([0], [0], color="#555555", linewidth=1.8, label="Linear fit"),
+        ]
     )
-    ax.set_xlim(axis_min, axis_max)
-    ax.set_ylim(axis_min, axis_max)
-    ax.set_aspect("equal", adjustable="box")
-
-    ax.set_xlabel(TRUE_COLUMN, fontsize=FONT_LABEL, labelpad=8)
-    ax.set_ylabel(PREDICTED_COLUMN, fontsize=FONT_LABEL, labelpad=8)
-    ax.set_title(
-        "True vs. Predicted Values by Growth Stage",
-        fontsize=FONT_TITLE,
+    fig.legend(
+        handles=stage_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.045),
+        ncol=4,
+        frameon=False,
+        fontsize=FONT_TICK,
+    )
+    fig.suptitle(
+        "Leaf-count predictions before and after fine-tuning",
+        fontsize=15,
         fontweight="bold",
-        pad=14,
+        y=0.98,
     )
-    ax.tick_params(
-        axis="both",
-        which="major",
-        labelsize=FONT_TICK,
-        width=0.9,
-        length=4,
-        direction="out",
+    fig.text(
+        0.5,
+        0.012,
+        "The same images are shown in both panels. Horizontal jitter is for visibility only.",
+        ha="center",
+        fontsize=8,
+        color="#555555",
     )
-    ax.grid(
-        True,
-        linestyle=":",
-        linewidth=0.8,
-        color="#8c8c8c",
-        alpha=0.35,
-        zorder=0,
-    )
-    ax.set_axisbelow(True)
-    for spine in ax.spines.values():
-        spine.set_linewidth(0.9)
-        spine.set_color("#444444")
-
-    ax.legend(
-        fontsize=FONT_LEGEND,
-        frameon=True,
-        framealpha=0.94,
-        facecolor="white",
-        edgecolor="#d0d0d0",
-        loc="lower right",
-        ncol=2,
-        handlelength=1.8,
-        columnspacing=1.0,
-    )
-    fig.tight_layout(pad=1.2)
+    fig.tight_layout(rect=(0.02, 0.12, 0.98, 0.93), w_pad=1.8)
     return fig
 
 
 def main() -> None:
-    """Load the data, create the figure, and save it beside this script."""
+    """Load the paired evaluation table and save the comparison figure."""
     data = load_data(INPUT_FILE)
     figure = create_plot(data)
     figure.savefig(OUTPUT_FILE, dpi=OUTPUT_DPI, bbox_inches="tight")
