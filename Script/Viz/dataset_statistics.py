@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -8,6 +7,7 @@ Dataset statistics and visualization for COCO Keypoints and YOLO Pose.
 Supported formats:
     1. COCO Keypoints JSON
     2. YOLO Pose TXT labels
+    3. LabelMe JSON linestrips
 
 Outputs:
     bbox_dimensions.pdf
@@ -29,6 +29,12 @@ Examples:
             --labels_dir /path/to/labels/train \
             --kpt_dims 3 \
             --output_dir ./yolo_statistics
+
+    LabelMe:
+        python dataset_statistics.py \
+            --format labelme \
+            --labelme_dir /path/to/labelme_json \
+            --output_dir ./labelme_statistics
 """
 
 import os
@@ -58,7 +64,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--format",
-        choices=["coco", "yolo"],
+        choices=["coco", "yolo", "labelme"],
         default="coco",
         help="Annotation format.",
     )
@@ -75,6 +81,24 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="YOLO dataset root containing images/ and labels/ directories.",
+    )
+    parser.add_argument(
+        "--labelme_json",
+        type=str,
+        default=None,
+        help="Path to one LabelMe JSON file.",
+    )
+    parser.add_argument(
+        "--labelme_dir",
+        type=str,
+        default=None,
+        help="Directory containing LabelMe JSON files.",
+    )
+    parser.add_argument(
+        "--bbox_expansion",
+        type=int,
+        default=25,
+        help="Pixels added around each LabelMe linestrip bbox.",
     )
     parser.add_argument(
         "--kpt_dims",
@@ -116,6 +140,25 @@ def parse_args() -> argparse.Namespace:
         "--no_kpt_plot",
         action="store_true",
         help="Disable keypoint spatial distribution plots.",
+    )
+    parser.add_argument(
+        "--exclude-category",
+        "--exclude_category",
+        dest="exclude_categories",
+        action="append",
+        default=[],
+        metavar="CATEGORY",
+        help=(
+            "Exclude annotations by category name or ID. "
+            "Repeat for multiple categories, for example "
+            "--exclude-category stem."
+        ),
+    )
+    parser.add_argument(
+        "--exclude-stem",
+        "--exclude_stem",
+        action="store_true",
+        help="Exclude all stem annotations from statistics.",
     )
 
     return parser.parse_args()
@@ -395,8 +438,231 @@ def load_yolo_pose_dataset(
 
 
 # ============================================================
+# 3.5 Load LabelMe linestrip dataset and convert to COCO-like
+# ============================================================
+
+def load_labelme_dataset(
+    labelme_json: str = None,
+    labelme_dir: str = None,
+    bbox_expansion: int = 25,
+) -> dict:
+    if bbox_expansion < 0:
+        raise ValueError("--bbox_expansion must be zero or positive.")
+
+    if labelme_json:
+        json_path = Path(labelme_json)
+        if not json_path.is_file():
+            raise FileNotFoundError(
+                f"LabelMe JSON file not found: {json_path}"
+            )
+        json_paths = [json_path]
+    elif labelme_dir:
+        directory = Path(labelme_dir)
+        if not directory.is_dir():
+            raise FileNotFoundError(
+                f"LabelMe directory not found: {directory}"
+            )
+        json_paths = sorted(
+            path for path in directory.rglob("*")
+            if path.is_file() and path.suffix.lower() == ".json"
+        )
+        if not json_paths:
+            raise ValueError(
+                f"No LabelMe JSON files found in directory: {directory}"
+            )
+    else:
+        raise ValueError(
+            "Provide --labelme_json or --labelme_dir."
+        )
+
+    images = []
+    annotations = []
+    annotation_id = 0
+    skipped_shapes = 0
+
+    print(f"Loading LabelMe JSON files: {len(json_paths)}")
+
+    for image_id, json_path in enumerate(json_paths):
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        img_w = data.get("imageWidth")
+        img_h = data.get("imageHeight")
+        if img_w is None or img_h is None:
+            mipdb_info = data.get("mipdb", {})
+            img_w = mipdb_info.get(
+                "source_image_width",
+                mipdb_info.get("label_space_width"),
+            )
+            img_h = mipdb_info.get(
+                "source_image_height",
+                mipdb_info.get("label_space_height"),
+            )
+
+        if not isinstance(img_w, (int, float)) or not isinstance(
+            img_h, (int, float)
+        ):
+            raise ValueError(
+                f"Missing image dimensions in LabelMe JSON: {json_path}"
+            )
+        img_w = float(img_w)
+        img_h = float(img_h)
+        if img_w <= 0 or img_h <= 0:
+            raise ValueError(
+                f"Invalid image dimensions in LabelMe JSON: {json_path}"
+            )
+
+        images.append({
+            "id": image_id,
+            "file_name": data.get("imagePath", json_path.stem),
+            "width": img_w,
+            "height": img_h,
+        })
+
+        for shape in data.get("shapes", []):
+            if shape.get("shape_type") != "linestrip":
+                continue
+
+            label = str(shape.get("label", "")).strip()
+            points = shape.get("points", [])
+            if not label or not points:
+                skipped_shapes += 1
+                continue
+
+            parsed_points = []
+            for point in points:
+                if not isinstance(point, (list, tuple)) or len(point) != 2:
+                    raise ValueError(
+                        f"Invalid point in {json_path}, label '{label}'."
+                    )
+                x, y = float(point[0]), float(point[1])
+                if not np.isfinite([x, y]).all():
+                    raise ValueError(
+                        f"Non-finite point in {json_path}, label '{label}'."
+                    )
+                parsed_points.append([x, y])
+
+            original_points = parsed_points
+            visibility = list(
+                shape.get("visibility", [1] * len(original_points))
+            )
+
+            x_coords = [point[0] for point in original_points]
+            y_coords = [point[1] for point in original_points]
+            bbox_x = max(0.0, min(x_coords) - bbox_expansion)
+            bbox_y = max(0.0, min(y_coords) - bbox_expansion)
+            bbox_x2 = min(img_w, max(x_coords) + bbox_expansion)
+            bbox_y2 = min(img_h, max(y_coords) + bbox_expansion)
+            bbox_w = bbox_x2 - bbox_x
+            bbox_h = bbox_y2 - bbox_y
+
+            if bbox_w <= 0 or bbox_h <= 0:
+                skipped_shapes += 1
+                continue
+
+            if "-y" in label:
+                category_name = "leaf"
+                corn_id = label.split("-y")[0]
+                category_id = 2
+            else:
+                category_name = "stem"
+                corn_id = label
+                category_id = 1
+
+            keypoints = []
+            for i, (x, y) in enumerate(original_points):
+                source_visibility = (
+                    visibility[i] if i < len(visibility) else 1
+                )
+                if source_visibility == 0:
+                    coco_visibility = 1
+                else:
+                    coco_visibility = 2
+                keypoints.extend([x, y, coco_visibility])
+
+            annotations.append({
+                "id": annotation_id,
+                "image_id": image_id,
+                "category_id": category_id,
+                "category_name": category_name,
+                "corn_id": corn_id,
+                "bbox": [bbox_x, bbox_y, bbox_w, bbox_h],
+                "keypoints": keypoints,
+            })
+            annotation_id += 1
+
+    print(f"Images loaded: {len(images)}")
+    print(f"Annotations loaded: {len(annotations)}")
+    print(f"Skipped empty/invalid linestrips: {skipped_shapes}")
+
+    return {
+        "images": images,
+        "annotations": annotations,
+        "categories": [
+            {"id": 1, "name": "stem"},
+            {"id": 2, "name": "leaf"},
+        ],
+    }
+
+
+# ============================================================
 # 4. Parse annotations into DataFrames
 # ============================================================
+
+def filter_annotations_by_category(
+    coco: dict,
+    excluded_categories: list,
+) -> tuple[dict, int]:
+    if not excluded_categories:
+        return coco, 0
+
+    category_names_by_id = {
+        category["id"]: str(category.get("name", "")).strip()
+        for category in coco.get("categories", [])
+        if "id" in category
+    }
+
+    excluded_names = set()
+    excluded_ids = set()
+
+    for value in excluded_categories:
+        for item in str(value).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if item.isdigit():
+                excluded_ids.add(int(item))
+            else:
+                excluded_names.add(item.casefold())
+
+    stem_aliases = {"stem", "茎"}
+    for name in tuple(excluded_names):
+        if name in stem_aliases:
+            excluded_names.update(stem_aliases)
+
+    kept_annotations = []
+    excluded_count = 0
+
+    for ann in coco["annotations"]:
+        category_id = ann.get("category_id")
+        category_name = str(
+            ann.get(
+                "category_name",
+                category_names_by_id.get(category_id, ""),
+            )
+        ).strip()
+        normalized_name = category_name.casefold()
+
+        if category_id in excluded_ids or normalized_name in excluded_names:
+            excluded_count += 1
+            continue
+
+        kept_annotations.append(ann)
+
+    filtered_coco = dict(coco)
+    filtered_coco["annotations"] = kept_annotations
+    return filtered_coco, excluded_count
+
 
 def build_statistics(coco: dict):
     images_by_id = {
@@ -448,6 +714,8 @@ def build_statistics(coco: dict):
         bbox_rows.append({
             "image_id": ann["image_id"],
             "category_id": ann.get("category_id", -1),
+            "category_name": ann.get("category_name", ""),
+            "corn_id": ann.get("corn_id", ""),
             "bbox_x": x,
             "bbox_y": y,
             "bbox_w": w,
@@ -492,6 +760,9 @@ def build_statistics(coco: dict):
 
             kpt_rows.append({
                 "image_id": ann["image_id"],
+                "category_id": ann.get("category_id", -1),
+                "category_name": ann.get("category_name", ""),
+                "corn_id": ann.get("corn_id", ""),
                 "kp_index": k,
                 "x": kx,
                 "y": ky,
@@ -504,13 +775,14 @@ def build_statistics(coco: dict):
             })
 
     bbox_columns = [
-        "image_id", "category_id",
+        "image_id", "category_id", "category_name", "corn_id",
         "bbox_x", "bbox_y", "bbox_w", "bbox_h",
         "area", "aspect_ratio", "img_w", "img_h",
     ]
 
     kpt_columns = [
-        "image_id", "kp_index", "x", "y",
+        "image_id", "category_id", "category_name", "corn_id",
+        "kp_index", "x", "y",
         "x_norm", "y_norm", "visible_flag",
         "is_occluded", "img_w", "img_h",
     ]
@@ -823,6 +1095,42 @@ def main() -> None:
         output_dir = (
             args.output_dir
             or os.path.abspath("./yolo_statistics")
+        )
+
+    elif args.format == "labelme":
+        if not args.labelme_json and not args.labelme_dir:
+            raise ValueError(
+                "--labelme_json or --labelme_dir is required "
+                "when --format labelme."
+            )
+
+        coco = load_labelme_dataset(
+            labelme_json=args.labelme_json,
+            labelme_dir=args.labelme_dir,
+            bbox_expansion=args.bbox_expansion,
+        )
+
+        if args.output_dir:
+            output_dir = args.output_dir
+        elif args.labelme_json:
+            output_dir = os.path.dirname(
+                os.path.abspath(args.labelme_json)
+            )
+        else:
+            output_dir = os.path.abspath("./labelme_statistics")
+
+    excluded_categories = list(args.exclude_categories)
+    if args.exclude_stem:
+        excluded_categories.append("stem")
+
+    coco, excluded_count = filter_annotations_by_category(
+        coco,
+        excluded_categories,
+    )
+    if excluded_categories:
+        print(
+            f"Excluded {excluded_count} annotations by category: "
+            f"{', '.join(excluded_categories)}"
         )
 
     os.makedirs(output_dir, exist_ok=True)

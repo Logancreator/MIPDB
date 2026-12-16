@@ -10,7 +10,7 @@ from scipy import stats
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 
-INPUT_FILE = Path(__file__).with_name("SI-2.xlsx")
+INPUT_FILE = Path(__file__).with_name("NewSI-3-ExternalValidation.xlsx")
 OUTPUT_FILE = Path(__file__).with_name("regression_before_after_finetune.png")
 
 FIG_SIZE = (12.0, 5.8)
@@ -28,8 +28,8 @@ CLASS_TITLES = {
     "ZeroShot": "Before fine-tuning (zero-shot)",
     "FineTune": "After fine-tuning",
 }
-STAGE_LABELS = {"v3-v5": "V3–V5", "v6-vt": "V6–VT"}
-STAGE_COLORS = {"v3-v5": "#2878B5", "v6-vt": "#E07A2D"}
+STAGE_LABELS = {"v5-v8": "V5–V8", "v9-v11": "V9–V11"}
+STAGE_COLORS = {"v5-v8": "#2878B5", "v9-v11": "#E07A2D"}
 
 FONT_LABEL = 11
 FONT_TITLE = 13
@@ -275,14 +275,6 @@ def create_plot(data: pd.DataFrame) -> plt.Figure:
         fontsize=15,
         fontweight="bold",
         y=0.98,
-    )
-    fig.text(
-        0.5,
-        0.012,
-        "The same images are shown in both panels. Horizontal jitter is for visibility only.",
-        ha="center",
-        fontsize=8,
-        color="#555555",
     )
     fig.tight_layout(rect=(0.02, 0.12, 0.98, 0.93), w_pad=1.8)
     return fig
