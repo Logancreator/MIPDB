@@ -9,6 +9,9 @@ from matplotlib.lines import Line2D
 from scipy import stats
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
+plt.rcParams["font.family"] = "serif"
+plt.rcParams["font.serif"] = ["Times New Roman"]
+plt.rcParams["mathtext.fontset"] = "stix"
 
 INPUT_FILE = Path(__file__).with_name("NewSI-3-ExternalValidation.xlsx")
 OUTPUT_FILE = Path(__file__).with_name("regression_before_after_finetune.png")
@@ -276,7 +279,7 @@ def create_plot(data: pd.DataFrame) -> plt.Figure:
         fontweight="bold",
         y=0.98,
     )
-    fig.tight_layout(rect=(0.02, 0.12, 0.98, 0.93), w_pad=1.8)
+    fig.tight_layout(rect=(0.02, 0.12, 0.98, 0.93), w_pad=1.0)
     return fig
 
 
